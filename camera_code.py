@@ -4,8 +4,7 @@ import sys
 import subprocess
 import cv2
 import numpy as np
-os.environ["LIBCAMERA_LOG_LEVELS"] = "*:ERROR"
-from picamera2 import Picamera2
+
 
 # Try importing Raspberry Pi GPIO library for physical hardware controls
 
@@ -124,7 +123,7 @@ current_led_state = False
 # Prevents tracking_history from growing without bound during long deployments.
 TRACK_STALE_FRAMES = 90  # ~3 seconds at 30fps
 
-local_tmp = "/home/rohan/Edge-Collision-AI/tmp"
+local_tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
 os.makedirs(local_tmp, exist_ok=True)
 os.environ["TMPDIR"] = local_tmp
 os.environ["PIP_TMPDIR"] = local_tmp
@@ -140,10 +139,26 @@ except ImportError:
 print("Loading YOLOv8 Nano model...")
 model = YOLO("yolov8n.pt")
 
-print("Initializing Arducam V2 Radar Array...")
-picam2 = Picamera2()
-video_config = picam2.create_video_configuration(main={"format": "RGB888", "size": (FRAME_W, FRAME_H)})
-picam2.configure(video_config)
+from getpass import getpass
+from urllib.parse import quote
+
+print("Connecting to ANNKE camera...")
+
+camera_password = getpass("Camera admin password: ")
+encoded_password = quote(camera_password, safe="")
+
+RTSP_URL = (
+    f"rtsp://admin:{encoded_password}"
+    "@10.0.0.76:554/Streaming/channels/101"
+)
+
+cap = cv2.VideoCapture(RTSP_URL, cv2.CAP_FFMPEG)
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+if not cap.isOpened():
+    raise RuntimeError("Could not connect to ANNKE camera.")
+
+print("ANNKE camera connected!")
 
 annotated_avi = "yolo_output.avi"
 final_mp4 = "arducam_video.mp4"
@@ -151,7 +166,7 @@ final_mp4 = "arducam_video.mp4"
 # Filtered COCO IDs: 0=person, 1=bicycle, 2=car, 3=motorcycle, 5=bus, 7=truck
 road_safety_classes = [0, 1, 2, 3, 5, 7]
 
-picam2.start()
+
 start_time = time.time()
 frame_count = 0
 
@@ -167,9 +182,10 @@ try:
         # 1. UPDATE CALIBRATION STATE (non-blocking hold-to-confirm logic)
         road_mode = update_calibration_state()
 
-        rgb_frame = picam2.capture_array()
-        if rgb_frame is not None:
-            bgr_canvas = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
+        ret, bgr_canvas = cap.read()
+
+        if ret and bgr_canvas is not None:
+            bgr_canvas = cv2.resize(bgr_canvas, (FRAME_W, FRAME_H))
 
             # 2. Run YOLO tracking over frame
             track_results = model.track(source=bgr_canvas, conf=0.25, persist=True, verbose=False, classes=road_safety_classes, tracker="bytetrack.yaml", imgsz=320)
@@ -181,7 +197,7 @@ try:
             right_oncoming = []
             wrong_way_detected = False   # frame-level flag, used for the risk score
             pedestrian_hazard = False
-
+            pedestrian_risk_value = 0
             seen_ids_this_frame = set()
 
             if results.boxes is not None and results.boxes.id is not None:
@@ -191,51 +207,76 @@ try:
 
                 # Visual Anchor Points
                 cv2.circle(annotated_frame, (VERTEX_X, VERTEX_Y), 15, (0, 0, 255), -1)
-                pedestrian_hazard=False
-                pedestrian_risk_value=0.0
+
                 for box, track_id, cls_id in zip(boxes, track_ids, class_ids):
                     seen_ids_this_frame.add(track_id)
-                    x1, y1, x2, y2 = box
-                    cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
-                    is_pedestrian = (cls_id == 0)
 
-                    distance_to_vertex = np.sqrt((cx - VERTEX_X) ** 2 + (cy - VERTEX_Y) ** 2)
-                    speed_px = 0.0
+                    x1, y1, x2, y2 = box
+
+                    # Approximate where the vehicle touches the road.
+                    cx = int((x1 + x2) / 2)
+                    cy = int(y2)
+
+                    is_pedestrian = (cls_id == 0)
+                    distance_to_vertex = np.sqrt(
+                        (cx - VERTEX_X) ** 2 + (cy - VERTEX_Y) ** 2
+                    )
+
+                    now = time.monotonic()
+                    speed_px_per_sec = 0.0
                     prev_x = cx
 
                     this_object_wrong_way = False
 
-                    if track_id in tracking_history:
-                        prev_x, prev_y = tracking_history[track_id]["last_pos"]
-                        speed_px = np.sqrt((cx - prev_x) ** 2 + (cy - prev_y) ** 2)
-                        speed_px = (0.7 * speed_px) + (0.3 * tracking_history[track_id]["speed_px_per_frame"])
+                    previous = tracking_history.get(track_id)
+
+                    if previous is not None:
+                        prev_x, prev_y = previous["last_pos"]
+                        dt = now - previous["last_time"]
+
+                        if dt > 0:
+                            dx = cx - prev_x
+                            dy = cy - prev_y
+
+                            instantaneous_speed = np.sqrt(dx**2 + dy**2) / dt
+
+                            # Smooth noisy estimates.
+                            speed_px_per_sec = (
+                                0.7 * instantaneous_speed
+                                + 0.3 * previous["speed_px_per_sec"]
+                            )
 
                     tracking_history[track_id] = {
                         "last_pos": (cx, cy),
-                        "speed_px_per_frame": speed_px,
+                        "speed_px_per_sec": speed_px_per_sec,
+                        "last_time": now,
                         "last_seen_frame": frame_count,
                     }
 
-                    if speed_px > 0.5:
-                        tta_frames = distance_to_vertex / speed_px
+                    if road_mode == "two_way":
+                        if speed_px_per_sec > 5.0:
+                            tta_seconds_approx = distance_to_vertex / speed_px_per_sec
 
-                        if road_mode == "two_way":
                             if cx < VERTEX_X and cx > prev_x:
-                                left_oncoming.append({"id": track_id, "tta": tta_frames})
+                                left_oncoming.append({
+                                    "id": track_id,
+                                    "tta": tta_seconds_approx
+                                })
                             elif cx > VERTEX_X and cx < prev_x:
-                                right_oncoming.append({"id": track_id, "tta": tta_frames})
+                                right_oncoming.append({
+                                    "id": track_id,
+                                    "tta": tta_seconds_approx
+                                })
 
-                        elif road_mode == "one_way":
-                            if ONE_WAY_FLOW == "left_to_right":
-                                if cx < prev_x and not is_pedestrian:
-                                    this_object_wrong_way = True
-                                    wrong_way_detected = True
-                            elif ONE_WAY_FLOW == "right_to_left":
-                                if cx > prev_x and not is_pedestrian:
-                                    this_object_wrong_way = True
-                                    wrong_way_detected = True
-
-                    pedestrian_risk_value=0
+                    elif road_mode == "one_way":
+                        if ONE_WAY_FLOW == "left_to_right":
+                            if cx < prev_x and not is_pedestrian:
+                                this_object_wrong_way = True
+                                wrong_way_detected = True
+                        elif ONE_WAY_FLOW == "right_to_left":
+                            if cx > prev_x and not is_pedestrian:
+                                this_object_wrong_way = True
+                                wrong_way_detected = True
                     if is_pedestrian and distance_to_vertex < 150:
                         pedestrian_hazard = True
                         this_pedestrian_risk = max(0.0, min(75.0, (1.0 - (distance_to_vertex / 150.0)) * 75.0))
@@ -271,6 +312,11 @@ try:
                 elif pedestrian_hazard:
                     collision_risk = pedestrian_risk_value
                     status_text = "PEDESTRIAN IN BLIND CURVE"
+            if pedestrian_hazard:
+                collision_risk = max(collision_risk, pedestrian_risk_value)
+
+                if pedestrian_risk_value > 0 and status_text == "ROAD CLEAR":
+                    status_text = "PEDESTRIAN IN BLIND CURVE"
 
             # --- ON-SCREEN VIDEO BANNER CONFIRMATION OVERLAY ---
             banner_color = (0, 128, 0) if road_mode == "two_way" else (139, 0, 0)  # Green bar vs Blue/Navy bar
@@ -285,6 +331,9 @@ try:
                         cv2.FONT_HERSHEY_DUPLEX, 0.6, risk_color, 2)
             cv2.putText(annotated_frame, f"STATUS: {status_text}", (20, 95),
                         cv2.FONT_HERSHEY_DUPLEX, 0.5, (255, 255, 255), 1)
+
+        if pedestrian_risk_value > 0 and status_text == "ROAD CLEAR":
+            status_text = "PEDESTRIAN IN BLIND CURVE"
 
             # --- HARDWARE BLINK DRIVER (warning strip - not yet wired) ---
             #  if collision_risk > 10:
@@ -307,8 +356,7 @@ except KeyboardInterrupt:
 finally:
     if GPIO_AVAILABLE:
         GPIO.cleanup()
-    picam2.stop()
-    picam2.close()
+    cap.release()
     video_writer.release()
     elapsed_real_time = time.time() - start_time
     actual_fps = frame_count / elapsed_real_time if elapsed_real_time > 0 else 15.0
