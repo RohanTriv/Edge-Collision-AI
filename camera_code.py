@@ -183,6 +183,7 @@ try:
         road_mode = update_calibration_state()
 
         ret, bgr_canvas = cap.read()
+        print("CAMERA FRAME:", ret)
 
         if ret and bgr_canvas is not None:
             bgr_canvas = cv2.resize(bgr_canvas, (FRAME_W, FRAME_H))
