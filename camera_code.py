@@ -189,8 +189,10 @@ try:
             bgr_canvas = cv2.resize(bgr_canvas, (FRAME_W, FRAME_H))
 
             # 2. Run YOLO tracking over frame
+            inference_start = time.time()
             track_results = model.track(source=bgr_canvas, conf=0.25, persist=True, verbose=False, classes=road_safety_classes, tracker="bytetrack.yaml", imgsz=320)
             results = track_results[0]
+            print(f"YOLO inference: {time.time() - inference_start:.3f}s")
             annotated_frame = bgr_canvas.copy()
 
             # Track evaluation registers
