@@ -332,25 +332,9 @@ try:
                         cv2.FONT_HERSHEY_DUPLEX, 0.6, risk_color, 2)
             cv2.putText(annotated_frame, f"STATUS: {status_text}", (20, 95),
                         cv2.FONT_HERSHEY_DUPLEX, 0.5, (255, 255, 255), 1)
-
-        if pedestrian_risk_value > 0 and status_text == "ROAD CLEAR":
-            status_text = "PEDESTRIAN IN BLIND CURVE"
-
-            # --- HARDWARE BLINK DRIVER (warning strip - not yet wired) ---
-            #  if collision_risk > 10:
-            #     flash_interval = max(0.05, 0.6 - (collision_risk / 200.0))
-            #     if time.time() - last_led_flash_time > flash_interval:
-            #        current_led_state = not current_led_state
-            #        if GPIO_AVAILABLE:
-            #           GPIO.output(LED_PIN, GPIO.HIGH if current_led_state else GPIO.LOW)
-            #       last_led_flash_time = time.time()
-            # else:
-            #   if GPIO_AVAILABLE:
-            #    GPIO.output(LED_PIN, GPIO.LOW)
-
-            # Write this frame directly instead of buffering in a list
             video_writer.write(annotated_frame)
             frame_count += 1
+        
 
 except KeyboardInterrupt:
     print("\nSystem paused.")
